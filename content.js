@@ -1,49 +1,51 @@
-const script = document.createElement('script');
-script.src = chrome.runtime.getURL('inject.js');
-script.onload = function() { this.remove(); };
-(document.head || document.documentElement).appendChild(script);
+(() => {
+  // executeScript で再注入されたときにリスナーを二重登録しないため。isolated world なのでページからは見えない
+  if (window.__tabVolumeManagerContent) return;
+  window.__tabVolumeManagerContent = true;
 
-const rawUrl = decodeURIComponent(window.location.href);
-const urlObj = new URL(rawUrl);
-const domainKey = `vol_${urlObj.origin}`; 
-const specificKey = `vol_${urlObj.origin}${urlObj.pathname}${urlObj.search}`;
+  // inject.js と同じ名前にすること
+  const SET_EVENT = 'tab-volume-manager:set';
 
-// 初期ロード時の設定読み込みと適用
-chrome.storage.local.get([domainKey, specificKey], (result) => {
-  let targetData = result[specificKey] || result[domainKey];
+  let currentValue = 1.0;
+  let receivedCommand = false;
 
-  let savedVol = 1.0;
-  if (targetData) {
-    if (typeof targetData === 'object' && targetData.val !== undefined) {
-      savedVol = targetData.val;
-    } else if (typeof targetData === 'number') {
-      savedVol = targetData;
+  function applyVolume(value) {
+    currentValue = value;
+    // postMessage だとページ側の message リスナーにも届いてしまうため CustomEvent を使う。
+    // detail はワールドをまたぐのでプリミティブしか渡せない
+    document.dispatchEvent(new CustomEvent(SET_EVENT, { detail: value }));
+  }
+
+  chrome.runtime.onMessage.addListener((request, _sender, sendResponse) => {
+    if (request.action === 'setVolume') {
+      receivedCommand = true;
+      applyVolume(request.value);
+      // 応答しないと popup 側の sendMessage が失敗扱いになり、不要な再注入が走る
+      sendResponse({ ok: true });
+    } else if (request.action === 'getVolume') {
+      sendResponse({ value: currentValue });
+    }
+  });
+
+  async function getTopUrl() {
+    if (window === window.top) return location.href;
+    try {
+      const response = await chrome.runtime.sendMessage({ action: 'getTabUrl' });
+      return response?.url ?? null;
+    } catch (e) {
+      return null;
     }
   }
 
-  if (savedVol !== 1.0) {
-    // スクリプト注入のタイミングを考慮して遅延を入れる
-    setTimeout(() => {
-      window.postMessage({ type: "VOLUME_BOOSTER_SET", value: savedVol }, "*");
-    }, 100);
+  async function applySavedVolume() {
+    // iframe でもトップページの設定を使う。iframe 自身の URL だと埋め込み動画などに設定が効かない
+    const keys = getUrlKeys(await getTopUrl());
+    if (!keys) return;
+    const items = await chrome.storage.local.get(storageKeysFor(keys));
+    const saved = resolveSavedVolume(items, keys);
+    // 読み込み中にポップアップから操作された場合はそちらを優先する
+    if (saved !== null && !receivedCommand) applyVolume(saved);
   }
-});
 
-// ポップアップからのメッセージを受信し、inject.jsへ転送
-chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-  if (request.action === "setVolume") {
-    window.postMessage({ type: "VOLUME_BOOSTER_SET", value: request.value }, "*");
-  }
-  
-  if (request.action === "getVolume") {
-    const responseHandler = (event) => {
-      if (event.source === window && event.data.type === "VOLUME_BOOSTER_GET_RESPONSE") {
-        window.removeEventListener("message", responseHandler);
-        sendResponse({ value: event.data.value });
-      }
-    };
-    window.addEventListener("message", responseHandler);
-    window.postMessage({ type: "VOLUME_BOOSTER_GET_REQUEST" }, "*");
-    return true; // 非同期レスポンスを示す
-  }
-});
+  applySavedVolume();
+})();
