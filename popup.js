@@ -23,8 +23,7 @@ document.addEventListener('DOMContentLoaded', () => {
         this.targetY = this.el.scrollTop;
       }
 
-      const delta = e.deltaY;
-      this.targetY += delta;
+      this.targetY += e.deltaY;
 
       const maxScroll = this.el.scrollHeight - this.el.clientHeight;
       this.targetY = Math.max(0, Math.min(this.targetY, maxScroll));
@@ -43,7 +42,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
       this.el.scrollTop = this.currentY;
 
-      // 目標値に近づいたらスクロール終了
       if (Math.abs(diff) < 0.5) {
         this.currentY = this.targetY;
         this.el.scrollTop = this.targetY;
@@ -53,8 +51,7 @@ document.addEventListener('DOMContentLoaded', () => {
         this.rafId = requestAnimationFrame(this.update);
       }
     }
-    
-    // 状態リセット
+
     refresh() {
       this.currentY = this.el.scrollTop;
       this.targetY = this.el.scrollTop;
@@ -63,7 +60,6 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  // DOM要素のキャッシュ
   const els = {
     slider: document.getElementById('volume-slider'),
     display: document.getElementById('volume-value'),
@@ -82,102 +78,98 @@ document.addEventListener('DOMContentLoaded', () => {
     listContainer: document.getElementById('audio-list-container'),
     domainListContainer: document.getElementById('domain-list-container'),
     domainInput: document.getElementById('domain-input'),
-    addDomainBtn: document.getElementById('add-domain-btn')
+    addDomainBtn: document.getElementById('add-domain-btn'),
+    version: document.getElementById('app-version')
   };
 
-  // アプリバージョンの表示
-  const versionEl = document.getElementById('app-version');
-  if (versionEl) {
-    versionEl.textContent = chrome.runtime.getManifest().version;
-  }
+  els.version.textContent = chrome.runtime.getManifest().version;
 
-  // スクロールインスタンスの作成
   const listScroller = new MomentumScroller(els.listContainer);
   const domainScroller = new MomentumScroller(els.domainListContainer);
 
-  const knownKeys = new Set();
-  const MAX_SAVED_ITEMS = 500; // 保存する最大エントリー数
+  // chrome.storage.local の容量上限に近づかないよう、古い設定から削除する
+  const MAX_SAVED_ITEMS = 500;
+  const DEFAULT_PERCENT = 100;
   let isAccordionOpen = false;
+  let currentTab = null;
+  // 言語切り替えなどで描画が重なったとき、古い描画結果を捨てるための連番
+  let audioListRenderSeq = 0;
+  let domainListRenderSeq = 0;
+  const scrollObservers = new WeakMap();
 
-  // SVG定義
   const GLOBE_ICON_SVG = `<svg viewBox="0 0 24 24" width="100%" height="100%" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>`;
   const CHEVRON_ICON_SVG = `<svg viewBox="0 0 24 24" width="100%" height="100%" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>`;
   const RESET_ICON_SVG = `<svg viewBox="0 0 24 24" width="100%" height="100%" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M23 4v6h-6"></path><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path></svg>`;
   const CLOSE_ICON_SVG = `<svg viewBox="0 0 24 24" width="100%" height="100%" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>`;
 
-  // 言語データ
-  const i18n = (typeof i18nData !== 'undefined') ? i18nData : {
-    en: { 
-      title: "Volume Control", reset: "Reset", tabCurrent: "Current", tabList: "Tabs", tabDomains: "Defaults", 
-      empty: "No tabs found", emptyDomains: "No default settings saved", placeholder: "example.com", 
-      hiddenTitle: "Hidden Tabs", level: "Level", currentTag: "(Current)" 
-    },
-    ja: { 
-      title: "音量コントロール", reset: "リセット", tabCurrent: "現在のタブ", tabList: "タブ一覧", tabDomains: "デフォルト設定", 
-      empty: "タブが見つかりません", emptyDomains: "保存されたデフォルト設定はありません", placeholder: "example.com", 
-      hiddenTitle: "非表示のタブ", level: "レベル", currentTag: "(現在のタブ)" 
+  let currentLang = localStorage.getItem('lang') === 'ja' ? 'ja' : 'en';
+  const t = (key) => i18nData[currentLang][key];
+
+  // タブのタイトルや favicon の URL はサイトが自由に決められるので、innerHTML に入れず属性やテキストとして設定する。
+  // html は上の固定 SVG 定数を入れるときだけ使う
+  function h(tag, props = {}, children = []) {
+    const node = document.createElement(tag);
+    for (const [key, value] of Object.entries(props)) {
+      if (key === 'class') node.className = value;
+      else if (key === 'text') node.textContent = value;
+      else if (key === 'html') node.innerHTML = value;
+      else if (key === 'style') node.style.cssText = value;
+      else node.setAttribute(key, value);
     }
-  };
-  
-  let currentLang = localStorage.getItem('lang') || 'en';
+    children.forEach((child) => child && node.appendChild(child));
+    return node;
+  }
 
-  // スクロールアニメーションの監視
-  function attachScrollObserver(containerElement) {
-    const options = {
-      root: containerElement,
-      rootMargin: '0px',
-      threshold: 0.1
-    };
+  function createFavicon(url) {
+    return url ? h('img', { src: url }) : h('div', { class: 'default-icon', html: GLOBE_ICON_SVG });
+  }
 
+  function createSmallFavicon(url) {
+    return url
+      ? h('img', { src: url, style: 'width:16px;height:16px;object-fit:contain;border-radius:2px;' })
+      : h('div', {
+          style: 'width:16px;height:16px;color:var(--text-secondary);display:flex;align-items:center;justify-content:center;',
+          html: GLOBE_ICON_SVG
+        });
+  }
+
+  function showEmpty(container, message) {
+    container.replaceChildren(h('div', { class: 'empty-state' }, [h('p', { class: 'empty-msg', text: message })]));
+  }
+
+  function createSliderRow(className, percent) {
+    const slider = h('input', { type: 'range', class: className, min: '0', max: '400', value: String(percent) });
+    const valDisplay = h('span', { class: 'tab-val', text: `${percent}%` });
+    return { row: h('div', { class: 'tab-slider-row' }, [slider, valDisplay]), slider, valDisplay };
+  }
+
+  // スクロールで表示されたリスト項目を順にフェードインさせる
+  function attachScrollObserver(container) {
+    scrollObservers.get(container)?.disconnect();
     const observer = new IntersectionObserver((entries, obs) => {
       entries.forEach((entry, index) => {
         if (entry.isIntersecting) {
-          setTimeout(() => {
-            entry.target.classList.add('is-visible');
-          }, index * 40); 
+          setTimeout(() => entry.target.classList.add('is-visible'), index * 40);
           obs.unobserve(entry.target);
         }
       });
-    }, options);
-
-    const items = containerElement.querySelectorAll('.scroll-anim-item:not(.is-visible)');
-    items.forEach(item => observer.observe(item));
+    }, { root: container, threshold: 0.1 });
+    scrollObservers.set(container, observer);
+    container.querySelectorAll('.scroll-anim-item:not(.is-visible)').forEach((item) => observer.observe(item));
   }
 
-  function getIconHtml(url) {
-    if (url) {
-      return `<img src="${url}">`;
-    } else {
-      return `<div class="default-icon">${GLOBE_ICON_SVG}</div>`;
-    }
-  }
-
-  function getSmallIconHtml(url) {
-    if (url) {
-      return `<img src="${url}" style="width:16px;height:16px;object-fit:contain;border-radius:2px;">`;
-    } else {
-      return `<div style="width:16px;height:16px;color:var(--text-secondary);display:flex;align-items:center;justify-content:center;">${GLOBE_ICON_SVG}</div>`;
-    }
-  }
-
-  // 言語の更新
   function updateLangUI() {
     els.langText.textContent = currentLang.toUpperCase();
-    els.titleText.textContent = i18n[currentLang].title;
-    els.resetBtn.textContent = i18n[currentLang].reset;
-    els.navCurrent.textContent = i18n[currentLang].tabCurrent;
-    els.navList.textContent = i18n[currentLang].tabList;
-    els.navDomains.textContent = i18n[currentLang].tabDomains;
-    els.domainInput.placeholder = i18n[currentLang].placeholder;
-
-    if (els.labelLevel) {
-      els.labelLevel.textContent = i18n[currentLang].level;
-    }
-
+    els.titleText.textContent = t('title');
+    els.resetBtn.textContent = t('reset');
+    els.navCurrent.textContent = t('tabCurrent');
+    els.navList.textContent = t('tabList');
+    els.navDomains.textContent = t('tabDomains');
+    els.domainInput.placeholder = t('placeholder');
+    els.labelLevel.textContent = t('level');
     localStorage.setItem('lang', currentLang);
   }
 
-  // 言語切り替えイベント
   els.langToggle.addEventListener('click', () => {
     currentLang = currentLang === 'en' ? 'ja' : 'en';
     updateLangUI();
@@ -185,20 +177,17 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!els.secDomains.classList.contains('hidden')) renderDomainList();
   });
 
-  // テーマ設定
-  const savedTheme = localStorage.getItem('theme');
-  if (savedTheme === 'dark') document.documentElement.classList.add('dark-mode');
-  
+  if (localStorage.getItem('theme') === 'dark') document.documentElement.classList.add('dark-mode');
+
   els.themeToggle.addEventListener('click', () => {
     document.documentElement.classList.toggle('dark-mode');
     localStorage.setItem('theme', document.documentElement.classList.contains('dark-mode') ? 'dark' : 'light');
   });
 
-  // タブ切り替え処理
   function switchTab(target) {
-    [els.navCurrent, els.navList, els.navDomains].forEach(btn => btn.classList.remove('active'));
-    [els.secCurrent, els.secList, els.secDomains].forEach(sec => sec.classList.add('hidden'));
-    
+    [els.navCurrent, els.navList, els.navDomains].forEach((btn) => btn.classList.remove('active'));
+    [els.secCurrent, els.secList, els.secDomains].forEach((sec) => sec.classList.add('hidden'));
+
     if (target === 'current') {
       els.navCurrent.classList.add('active');
       els.secCurrent.classList.remove('hidden');
@@ -219,135 +208,106 @@ document.addEventListener('DOMContentLoaded', () => {
   els.navList.addEventListener('click', () => switchTab('list'));
   els.navDomains.addEventListener('click', () => switchTab('domains'));
 
-  // スライダー表示更新
-  function updateSliderUI(value) {
-    els.slider.value = value;
-    els.display.textContent = value;
+  function updateSliderUI(percent) {
+    els.slider.value = percent;
+    els.display.textContent = percent;
   }
 
-  // URLからキー（オリジン、フルパス）を生成
-  function getUrlKeys(url) {
-    try { 
-      const rawUrl = decodeURIComponent(url);
-      const u = new URL(rawUrl);
-      return {
-        origin: u.origin,                             
-        full: u.origin + u.pathname + u.search        
-      };
-    } catch(e) { return null; }
+  function isCurrentTab(tab) {
+    return currentTab !== null && tab.id === currentTab.id;
   }
 
-  // 保存データからボリューム値を抽出
-  function extractVolume(item) {
-    if (typeof item === 'number') return item;
-    if (item && typeof item.val === 'number') return item.val;
-    return 1.0;
+  function timestampOf(item) {
+    return (item && typeof item === 'object' && item.ts) || 0;
   }
 
-  // ストレージから既知のキーを読み込む
-  function loadKnownKeys(callback) {
-    knownKeys.clear();
-    chrome.storage.local.get(null, (items) => {
-      Object.keys(items).forEach(key => {
-        if (key.startsWith('vol_http')) {
-          knownKeys.add(key.replace('vol_', ''));
-        }
-      });
-      if (callback) callback();
-    });
-  }
-
-  // 非表示リストの取得
-  function getHiddenUrls() {
-    return new Promise((resolve) => {
-      chrome.storage.local.get(['hiddenUrls'], (result) => {
-        resolve(result.hiddenUrls || []);
-      });
-    });
-  }
-
-  // 非表示リストの切り替え
-  function toggleHiddenUrl(url, shouldHide) {
-    return new Promise((resolve) => {
-      chrome.storage.local.get(['hiddenUrls'], (result) => {
-        let list = result.hiddenUrls || [];
-        if (shouldHide) {
-          if (!list.includes(url)) list.push(url);
-        } else {
-          list = list.filter(u => u !== url);
-        }
-        chrome.storage.local.set({ hiddenUrls: list }, resolve);
-      });
-    });
-  }
-
-  // 音量保存
-  function saveVolumeWithLimit(keySuffix, value) {
+  async function saveVolume(keySuffix, percent) {
     const key = `vol_${keySuffix}`;
-    const multiplier = parseFloat(value) / 100;
-    const newData = { val: multiplier, ts: Date.now() };
+    const items = await chrome.storage.local.get(null);
 
-    chrome.storage.local.get(null, (items) => {
-      const allKeys = Object.keys(items).filter(k => k.startsWith('vol_'));
-      const isNew = !items[key];
-
-      if (isNew && allKeys.length >= MAX_SAVED_ITEMS) {
-        // 古いエントリを削除
-        let oldestKey = null;
-        let minTs = Infinity;
-        allKeys.forEach(k => {
-          const item = items[k];
-          const ts = (typeof item === 'object' && item.ts) ? item.ts : 0;
-          if (ts < minTs) {
-            minTs = ts;
-            oldestKey = k;
-          }
-        });
-        if (oldestKey) {
-          chrome.storage.local.remove(oldestKey, () => {
-             chrome.storage.local.set({ [key]: newData });
-             knownKeys.delete(oldestKey.replace('vol_', ''));
-             knownKeys.add(keySuffix);
-          });
-          return;
-        }
+    if (items[key] === undefined) {
+      const volumeKeys = Object.keys(items).filter((k) => k.startsWith('vol_'));
+      if (volumeKeys.length >= MAX_SAVED_ITEMS) {
+        const oldestKey = volumeKeys.reduce((a, b) => (timestampOf(items[a]) <= timestampOf(items[b]) ? a : b));
+        await chrome.storage.local.remove(oldestKey);
       }
+    }
 
-      chrome.storage.local.set({ [key]: newData }, () => {
-        knownKeys.add(keySuffix);
-      });
-    });
+    await chrome.storage.local.set({ [key]: { val: percent / 100, ts: Date.now() } });
   }
 
-  // タブへボリューム変更コマンドを送信
-  function sendVolumeCommand(tab, value, shouldSave = false) {
-    const multiplier = value / 100;
-    
-    chrome.tabs.sendMessage(tab.id, { action: "setVolume", value: multiplier })
-      .catch(() => {
-        // コンテンツスクリプトがロードされていない場合は注入を試みる
-        chrome.scripting.executeScript({
-          target: { tabId: tab.id },
-          files: ['content.js']
-        }).catch(() => {}); 
-      });
+  async function savePageVolume(url, percent) {
+    const keys = getUrlKeys(url);
+    if (!keys) return;
+    await saveVolume(keys.full, percent);
+    // 旧形式のキーが残っていると、削除やリセットの後にそちらが効いてしまう
+    if (keys.legacyFull !== keys.full) await chrome.storage.local.remove(`vol_${keys.legacyFull}`);
+  }
 
-    if (shouldSave) {
-      const keys = getUrlKeys(tab.url);
-      if (keys) {
-        saveVolumeWithLimit(keys.full, value);
+  function toPercent(multiplier) {
+    return Math.round(multiplier * 100);
+  }
+
+  async function getSavedPercent(url) {
+    const keys = getUrlKeys(url);
+    if (!keys) return null;
+    const saved = resolveSavedVolume(await chrome.storage.local.get(storageKeysFor(keys)), keys);
+    return saved === null ? null : toPercent(saved);
+  }
+
+  // ページ個別の設定を消して、ドメインのデフォルト(なければ 100%)に戻す
+  async function resetPageVolume(tab) {
+    const keys = getUrlKeys(tab.url);
+    let percent = DEFAULT_PERCENT;
+    if (keys) {
+      await chrome.storage.local.remove([`vol_${keys.full}`, `vol_${keys.legacyFull}`]);
+      const saved = await getSavedPercent(tab.url);
+      if (saved !== null) percent = saved;
+    }
+    await sendVolumeCommand(tab, percent);
+    return percent;
+  }
+
+  async function getHiddenUrls() {
+    const result = await chrome.storage.local.get('hiddenUrls');
+    return result.hiddenUrls || [];
+  }
+
+  async function setUrlHidden(url, hidden) {
+    const list = (await getHiddenUrls()).filter((u) => u !== url);
+    if (hidden) list.push(url);
+    await chrome.storage.local.set({ hiddenUrls: list });
+  }
+
+  // 拡張機能の導入前から開いていたタブには content script が入っていないので、ここで注入する
+  async function injectContentScripts(tabId) {
+    const target = { tabId, allFrames: true };
+    await chrome.scripting.executeScript({ target, files: ['inject.js'], world: 'MAIN' });
+    await chrome.scripting.executeScript({ target, files: ['keys.js', 'content.js'] });
+  }
+
+  async function sendVolumeCommand(tab, percent) {
+    const message = { action: 'setVolume', value: percent / 100 };
+    try {
+      await chrome.tabs.sendMessage(tab.id, message);
+    } catch (e) {
+      try {
+        await injectContentScripts(tab.id);
+        await chrome.tabs.sendMessage(tab.id, message);
+      } catch (e2) {
+        // chrome:// やウェブストアなど、拡張機能がスクリプトを入れられないページ
       }
     }
   }
 
-  // タブから現在のボリューム値を取得
   function getTabVolume(tabId) {
     return new Promise((resolve) => {
+      // 応答しないタブ(破棄済みなど)で一覧の表示が止まらないようにする
       const timeoutId = setTimeout(() => resolve(null), 500);
-      chrome.tabs.sendMessage(tabId, { action: "getVolume" }, (response) => {
+      chrome.tabs.sendMessage(tabId, { action: 'getVolume' }, (response) => {
         clearTimeout(timeoutId);
-        if (!chrome.runtime.lastError && response && response.value !== undefined) {
-          resolve(Math.round(response.value * 100));
+        if (!chrome.runtime.lastError && response && typeof response.value === 'number') {
+          resolve(toPercent(response.value));
         } else {
           resolve(null);
         }
@@ -355,384 +315,275 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  // 初期化処理
-  loadKnownKeys(() => {
-    chrome.tabs.query({ active: true, currentWindow: true }, async (tabs) => {
-      if(!tabs[0]) return;
-      const tab = tabs[0];
-      const keys = getUrlKeys(tab.url);
+  async function init() {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab) return;
+    currentTab = tab;
 
-      let displayVal = 100;
-      let defaultVal = null;
+    const realPercent = await getTabVolume(tab.id);
+    if (realPercent !== null) {
+      updateSliderUI(realPercent);
+      return;
+    }
 
-      // 保存された設定があるか確認
-      if (keys) {
-        const specificKey = `vol_${keys.full}`;
-        const originKey = `vol_${keys.origin}`;
-        
-        const result = await chrome.storage.local.get([specificKey, originKey]);
-        
-        if (result[specificKey] !== undefined) {
-          defaultVal = Math.round(extractVolume(result[specificKey]) * 100);
-        } else if (result[originKey] !== undefined) {
-          defaultVal = Math.round(extractVolume(result[originKey]) * 100);
-        }
-      }
+    const percent = (await getSavedPercent(tab.url)) ?? DEFAULT_PERCENT;
+    updateSliderUI(percent);
+    if (percent !== DEFAULT_PERCENT) sendVolumeCommand(tab, percent);
+  }
 
-      const realVol = await getTabVolume(tab.id);
-
-      if (realVol !== null && realVol !== 100) {
-        displayVal = realVol;
-      } else if (defaultVal !== null && defaultVal !== 100) {
-        displayVal = defaultVal;
-        sendVolumeCommand(tab, displayVal, false);
-      } else if (realVol !== null) {
-        displayVal = realVol;
-      }
-      
-      updateSliderUI(displayVal);
-    });
-  });
-
-  // リアルタイムスライダーイベント
   els.slider.addEventListener('input', (e) => {
-    const val = e.target.value;
-    els.display.textContent = val;
-    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-      if(tabs[0]) sendVolumeCommand(tabs[0], val, false);
-    });
+    const percent = Number(e.target.value);
+    els.display.textContent = percent;
+    if (currentTab) sendVolumeCommand(currentTab, percent);
   });
 
-  // スライダー確定イベント
   els.slider.addEventListener('change', (e) => {
-    const val = e.target.value;
-    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-      if(tabs[0]) sendVolumeCommand(tabs[0], val, true);
-    });
+    if (currentTab) savePageVolume(currentTab.url, Number(e.target.value));
   });
 
-  // リセットボタン
-  els.resetBtn.addEventListener('click', () => {
-    updateSliderUI(100);
-    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-      if(tabs[0]) sendVolumeCommand(tabs[0], 100, true);
-    });
+  els.resetBtn.addEventListener('click', async () => {
+    if (!currentTab) return;
+    updateSliderUI(await resetPageVolume(currentTab));
   });
 
-  // タブ一覧リストのレンダリング
-  function renderAudioList() {
-    els.listContainer.innerHTML = '';
-    loadKnownKeys(() => {
-      chrome.tabs.query({ currentWindow: true }, async (allTabs) => {
-        const validTabs = allTabs.filter(t => t.url && !t.url.startsWith('chrome://'));
-        
-        if (validTabs.length === 0) {
-          els.listContainer.innerHTML = `<div class="empty-state"><p class="empty-msg">${i18n[currentLang].empty}</p></div>`;
-          return;
-        }
+  function createTabItem(tab, percent) {
+    const isCurrent = isCurrentTab(tab);
+    const titleStyle = (isCurrent || tab.audible) ? 'font-weight:600; color:var(--text-primary);' : 'color:var(--text-secondary);';
+    const title = h('div', { class: 'tab-title', title: tab.title, style: titleStyle, text: tab.title });
+    if (isCurrent) title.appendChild(h('span', { style: 'font-size:10px; opacity:0.6; margin-left:4px;', text: t('currentTag') }));
+    if (tab.audible) title.appendChild(h('span', { style: 'margin-left:auto;', text: '🔊' }));
 
-        const storageData = await chrome.storage.local.get(null);
-        const hiddenUrls = await getHiddenUrls();
+    const resetBtn = h('button', { class: 'reset-tab-btn', title: t('reset'), html: RESET_ICON_SVG });
+    const hideBtn = h('button', { class: 'hide-tab-btn', title: t('hideTab'), html: CLOSE_ICON_SVG });
+    const { row, slider, valDisplay } = createSliderRow('tab-slider', percent);
 
-        const tabPromises = validTabs.map(async (tab) => {
-          const keys = getUrlKeys(tab.url);
-          let savedVol = null;
+    const item = h('div', { class: 'tab-item scroll-anim-item' }, [
+      h('div', { class: 'tab-header' }, [
+        h('div', { class: 'tab-icon' }, [createFavicon(tab.favIconUrl)]),
+        title,
+        h('div', { class: 'tab-actions' }, [resetBtn, hideBtn])
+      ]),
+      row
+    ]);
 
-          if (keys) {
-             const specificV = storageData[`vol_${keys.full}`];
-             const originV = storageData[`vol_${keys.origin}`];
-             
-             if (specificV !== undefined) savedVol = Math.round(extractVolume(specificV) * 100);
-             else if (originV !== undefined) savedVol = Math.round(extractVolume(originV) * 100);
-          }
+    function showPercent(value) {
+      slider.value = value;
+      valDisplay.textContent = `${value}%`;
+      if (isCurrent) updateSliderUI(value);
+    }
 
-          const realVol = await getTabVolume(tab.id);
-          let finalVol = 100;
-          if (realVol !== null) finalVol = realVol;
-          else if (savedVol !== null) finalVol = savedVol;
+    slider.addEventListener('input', (e) => {
+      const value = Number(e.target.value);
+      showPercent(value);
+      sendVolumeCommand(tab, value);
+    });
 
-          return { tab, finalVol };
-        });
+    slider.addEventListener('change', (e) => {
+      savePageVolume(tab.url, Number(e.target.value));
+    });
 
-        let tabsWithVol = await Promise.all(tabPromises);
+    resetBtn.addEventListener('click', async () => {
+      showPercent(await resetPageVolume(tab));
+    });
 
-        // ソート順 (音が出ている > アクティブ > インデックス順)
-        tabsWithVol.sort((a, b) => {
-          const tA = a.tab, tB = b.tab;
-          if (tA.audible && !tB.audible) return -1;
-          if (!tA.audible && tB.audible) return 1;
-          if (tA.active && !tB.active) return -1;
-          if (!tA.active && tB.active) return 1;
-          return tA.index - tB.index;
-        });
+    hideBtn.addEventListener('click', async () => {
+      await setUrlHidden(tab.url, true);
+      renderAudioList();
+    });
 
-        const visibleTabs = tabsWithVol.filter(item => !hiddenUrls.includes(item.tab.url));
-        const hiddenTabs = tabsWithVol.filter(item => hiddenUrls.includes(item.tab.url));
+    return item;
+  }
 
-        visibleTabs.forEach(({ tab, finalVol }) => {
-          const item = document.createElement('div');
-          item.className = 'tab-item scroll-anim-item';
-          const iconHtml = getIconHtml(tab.favIconUrl);
-          
-          let badges = tab.active ? `<span style="font-size:10px; opacity:0.6; margin-left:4px;">${i18n[currentLang].currentTag}</span>` : '';
-          if (tab.audible) badges += `<span style="margin-left:auto;">🔊</span>`;
-          const titleStyle = (tab.active || tab.audible) ? 'font-weight:600; color:var(--text-primary);' : 'color:var(--text-secondary);';
+  function createHiddenAccordion(hiddenTabs) {
+    const header = h('button', { class: `accordion-header ${isAccordionOpen ? 'active' : ''}` }, [
+      h('span', { text: `${t('hiddenTitle')} (${hiddenTabs.length})` }),
+      h('span', { class: 'accordion-icon', html: CHEVRON_ICON_SVG })
+    ]);
 
-          item.innerHTML = `
-            <div class="tab-header">
-              <div class="tab-icon">${iconHtml}</div>
-              <div class="tab-title" title="${tab.title}" style="${titleStyle}">${tab.title}${badges}</div>
-              <div class="tab-actions">
-                <button class="reset-tab-btn" title="${i18n[currentLang].reset}">${RESET_ICON_SVG}</button>
-                <button class="hide-tab-btn" title="Hide">${CLOSE_ICON_SVG}</button>
-              </div>
-            </div>
-            <div class="tab-slider-row">
-              <input type="range" class="tab-slider" min="0" max="400" value="${finalVol}">
-              <span class="tab-val">${finalVol}%</span>
-            </div>
-          `;
-          els.listContainer.appendChild(item);
+    const content = h('div', { class: `accordion-content ${isAccordionOpen ? 'open' : ''}` });
+    if (isAccordionOpen) {
+      content.style.height = 'auto';
+      content.style.opacity = '1';
+      content.style.marginTop = '8px';
+    }
 
-          const slider = item.querySelector('.tab-slider');
-          const valDisplay = item.querySelector('.tab-val');
-          const hideBtn = item.querySelector('.hide-tab-btn');
-          const resetBtn = item.querySelector('.reset-tab-btn');
+    hiddenTabs.forEach(({ tab }) => {
+      const restoreBtn = h('button', { class: 'restore-btn', title: t('restoreTab'), text: '＋' });
+      restoreBtn.addEventListener('click', async () => {
+        await setUrlHidden(tab.url, false);
+        renderAudioList();
+      });
+      content.appendChild(h('div', { class: 'hidden-tab-item scroll-anim-item' }, [
+        h('div', { style: 'display:flex;align-items:center;gap:8px;overflow:hidden;' }, [
+          createSmallFavicon(tab.favIconUrl),
+          h('span', { style: 'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;', text: tab.title })
+        ]),
+        restoreBtn
+      ]));
+    });
 
-          slider.addEventListener('input', (e) => {
-            const v = e.target.value;
-            valDisplay.textContent = v + '%';
-            sendVolumeCommand(tab, v, false);
-            if (tab.active) updateSliderUI(v);
-          });
+    // height: auto はアニメーションできないので、実際の高さとの間で切り替える
+    header.addEventListener('click', () => {
+      isAccordionOpen = !isAccordionOpen;
+      header.classList.toggle('active');
 
-          slider.addEventListener('change', (e) => {
-            const v = e.target.value;
-            sendVolumeCommand(tab, v, true);
-          });
-
-          resetBtn.addEventListener('click', () => {
-             const defaultVal = 100;
-             slider.value = defaultVal;
-             valDisplay.textContent = defaultVal + '%';
-             sendVolumeCommand(tab, defaultVal, true);
-             if (tab.active) updateSliderUI(defaultVal);
-          });
-
-          hideBtn.addEventListener('click', async () => {
-            await toggleHiddenUrl(tab.url, true);
-            renderAudioList();
-          });
-        });
-
-        if (visibleTabs.length === 0 && hiddenTabs.length === 0) {
-           els.listContainer.innerHTML = `<div class="empty-state"><p class="empty-msg">${i18n[currentLang].empty}</p></div>`;
-        }
-
-        // 非表示タブがある場合はアコーディオンを表示
-        if (hiddenTabs.length > 0) {
-          const accContainer = document.createElement('div');
-          accContainer.className = 'accordion-container';
-          
-          const hiddenTitle = i18n[currentLang].hiddenTitle || "Hidden Tabs";
-          const header = document.createElement('button');
-          header.className = `accordion-header ${isAccordionOpen ? 'active' : ''}`;
-          header.innerHTML = `<span>${hiddenTitle} (${hiddenTabs.length})</span><span class="accordion-icon">${CHEVRON_ICON_SVG}</span>`;
-          
-          const content = document.createElement('div');
-          content.className = `accordion-content ${isAccordionOpen ? 'open' : ''}`;
-          
-          if (isAccordionOpen) {
-            content.style.height = 'auto';
-            content.style.opacity = '1';
-            content.style.marginTop = '8px';
-          }
-          
-          hiddenTabs.forEach(({ tab }) => {
-            const row = document.createElement('div');
-            row.className = 'hidden-tab-item scroll-anim-item';
-            const smallIconHtml = getSmallIconHtml(tab.favIconUrl);
-
-            row.innerHTML = `
-              <div style="display:flex;align-items:center;gap:8px;overflow:hidden;">
-                ${smallIconHtml}
-                <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${tab.title}</span>
-              </div>
-              <button class="restore-btn" title="Restore">＋</button>
-            `;
-            
-            row.querySelector('.restore-btn').addEventListener('click', async () => {
-              await toggleHiddenUrl(tab.url, false);
-              renderAudioList();
-            });
-            content.appendChild(row);
-          });
-
-          // アコーディオン開閉ロジック
-          header.addEventListener('click', () => {
-            isAccordionOpen = !isAccordionOpen;
-            header.classList.toggle('active');
-            
-            if (isAccordionOpen) {
-              content.classList.add('open');
-              const height = content.scrollHeight;
-              content.style.height = '0px';
-              
-              requestAnimationFrame(() => {
-                  content.style.height = height + 'px';
-                  content.style.opacity = '1';
-                  content.style.marginTop = '8px';
-              });
-              
-              content.addEventListener('transitionend', function setAuto() {
-                  if(isAccordionOpen) content.style.height = 'auto';
-              }, { once: true });
-              
-            } else {
-              const height = content.scrollHeight;
-              content.style.height = height + 'px';
-              content.style.opacity = '1';
-              content.style.marginTop = '8px';
-              
-              content.offsetHeight;
-              
-              requestAnimationFrame(() => {
-                  content.classList.remove('open');
-                  content.style.height = '0px';
-                  content.style.opacity = '0';
-                  content.style.marginTop = '0';
-              });
-            }
-          });
-
-          accContainer.appendChild(header);
-          accContainer.appendChild(content);
-          els.listContainer.appendChild(accContainer);
-        }
-
-        // アニメーション用オブザーバーのアタッチ
+      if (isAccordionOpen) {
+        content.classList.add('open');
+        const height = content.scrollHeight;
+        content.style.height = '0px';
         requestAnimationFrame(() => {
-          attachScrollObserver(els.listContainer);
+          content.style.height = `${height}px`;
+          content.style.opacity = '1';
+          content.style.marginTop = '8px';
         });
-      });
-    });
-  }
-
-  // ドメイン設定リストのレンダリング
-  function renderDomainList() {
-    els.domainListContainer.innerHTML = '';
-    loadKnownKeys(() => {
-      chrome.storage.local.get(null, (items) => {
-        // オリジンのみの設定を抽出
-        const keys = Object.keys(items).filter(k => {
-          if (!k.startsWith('vol_http')) return false;
-          const urlStr = k.replace('vol_', '');
-          try {
-            return urlStr === new URL(urlStr).origin;
-          } catch(e) { return false; }
-        });
-        
-        if (keys.length === 0) {
-          els.domainListContainer.innerHTML = `<div class="empty-state"><p class="empty-msg">${i18n[currentLang].emptyDomains}</p></div>`;
-          return;
-        }
-
-        keys.sort();
-
-        keys.forEach(key => {
-          const urlStr = key.replace('vol_', '');
-          const raw = items[key];
-          const val = Math.round(extractVolume(raw) * 100);
-          
-          let displayName = urlStr;
-          try { displayName = new URL(urlStr).hostname; } catch(e){}
-
-          const item = document.createElement('div');
-          item.className = 'domain-item scroll-anim-item';
-          
-          item.innerHTML = `
-            <div class="domain-header">
-              <span class="domain-title" title="${urlStr}">${displayName}</span>
-              <button class="delete-btn" title="Remove">${CLOSE_ICON_SVG}</button>
-            </div>
-            <div class="tab-slider-row">
-              <input type="range" class="domain-slider" min="0" max="400" value="${val}">
-              <span class="tab-val">${val}%</span>
-            </div>
-          `;
-          els.domainListContainer.appendChild(item);
-
-          const slider = item.querySelector('.domain-slider');
-          const valDisplay = item.querySelector('.tab-val');
-          
-          slider.addEventListener('input', (e) => {
-            valDisplay.textContent = e.target.value + '%';
-          });
-
-          slider.addEventListener('change', (e) => { 
-            const v = e.target.value;
-            saveVolumeWithLimit(urlStr, v);
-            syncTabsByKey(urlStr, v / 100);
-          });
-          
-          item.querySelector('.delete-btn').addEventListener('click', () => {
-            chrome.storage.local.remove(key, () => {
-               knownKeys.delete(urlStr);
-               syncTabsByKey(urlStr, 1.0);
-               renderDomainList();
-               chrome.tabs.query({active:true, currentWindow:true}, (tabs)=>{
-                 if(tabs[0]) updateSliderUI(100);
-               });
-            });
-          });
-        });
-
+        content.addEventListener('transitionend', () => {
+          if (isAccordionOpen) content.style.height = 'auto';
+        }, { once: true });
+      } else {
+        content.style.height = `${content.scrollHeight}px`;
+        content.style.opacity = '1';
+        content.style.marginTop = '8px';
+        // 上の高さを確定させてから 0 に変えないと、トランジションが起きない
+        content.offsetHeight;
         requestAnimationFrame(() => {
-          attachScrollObserver(els.domainListContainer);
+          content.classList.remove('open');
+          content.style.height = '0px';
+          content.style.opacity = '0';
+          content.style.marginTop = '0';
         });
-      });
+      }
     });
+
+    return h('div', { class: 'accordion-container' }, [header, content]);
   }
 
-  // 設定変更を現在開いている該当タブに同期
-  function syncTabsByKey(changedKey, multiplier) {
-    chrome.tabs.query({}, async (tabs) => {
-      const storageData = await chrome.storage.local.get(null);
-      tabs.forEach(t => {
-        const k = getUrlKeys(t.url);
-        if (!k) return;
-        
-        if (k.full === changedKey) {
-           chrome.tabs.sendMessage(t.id, { action: "setVolume", value: multiplier }).catch(()=>{});
-        }
-        else if (k.origin === changedKey) {
-           const specificKey = `vol_${k.full}`;
-           // 個別設定がない場合のみドメイン設定を適用
-           if (storageData[specificKey] === undefined) {
-             chrome.tabs.sendMessage(t.id, { action: "setVolume", value: multiplier }).catch(()=>{});
-           }
-        }
-      });
+  async function renderAudioList() {
+    const seq = ++audioListRenderSeq;
+    const allTabs = await chrome.tabs.query({ currentWindow: true });
+    const validTabs = allTabs.filter((tab) => tab.url && !tab.url.startsWith('chrome://'));
+
+    const [storageData, hiddenUrls, realPercents] = await Promise.all([
+      chrome.storage.local.get(null),
+      getHiddenUrls(),
+      Promise.all(validTabs.map((tab) => getTabVolume(tab.id)))
+    ]);
+    if (seq !== audioListRenderSeq) return;
+
+    if (validTabs.length === 0) {
+      showEmpty(els.listContainer, t('empty'));
+      return;
+    }
+
+    const tabsWithVol = validTabs.map((tab, i) => {
+      let percent = realPercents[i];
+      if (percent === null) {
+        const keys = getUrlKeys(tab.url);
+        const saved = keys ? resolveSavedVolume(storageData, keys) : null;
+        percent = saved === null ? DEFAULT_PERCENT : toPercent(saved);
+      }
+      return { tab, percent };
     });
+
+    // 音が出ている > 現在のタブ > タブの並び順
+    tabsWithVol.sort((a, b) =>
+      (b.tab.audible - a.tab.audible) || (b.tab.active - a.tab.active) || (a.tab.index - b.tab.index)
+    );
+
+    const visibleTabs = tabsWithVol.filter(({ tab }) => !hiddenUrls.includes(tab.url));
+    const hiddenTabs = tabsWithVol.filter(({ tab }) => hiddenUrls.includes(tab.url));
+
+    els.listContainer.replaceChildren(...visibleTabs.map(({ tab, percent }) => createTabItem(tab, percent)));
+    if (hiddenTabs.length > 0) els.listContainer.appendChild(createHiddenAccordion(hiddenTabs));
+
+    requestAnimationFrame(() => attachScrollObserver(els.listContainer));
   }
 
-  // ドメイン手動追加
-  els.addDomainBtn.addEventListener('click', () => {
+  function isOriginKey(urlStr) {
+    const keys = getUrlKeys(urlStr);
+    return keys !== null && keys.origin === urlStr;
+  }
+
+  // ドメインのデフォルト設定の変更を、そのドメインで開いているタブに反映する
+  async function syncTabsWithDomain(origin, percent) {
+    const [tabs, items] = await Promise.all([chrome.tabs.query({}), chrome.storage.local.get(null)]);
+    for (const tab of tabs) {
+      const keys = getUrlKeys(tab.url);
+      if (!keys || keys.origin !== origin) continue;
+      // ページ個別の設定があるタブはそちらが優先される
+      if (items[`vol_${keys.full}`] !== undefined || items[`vol_${keys.legacyFull}`] !== undefined) continue;
+      sendVolumeCommand(tab, percent);
+      if (isCurrentTab(tab)) updateSliderUI(percent);
+    }
+  }
+
+  function createDomainItem(origin, percent) {
+    const deleteBtn = h('button', { class: 'delete-btn', title: t('removeDomain'), html: CLOSE_ICON_SVG });
+    const { row, slider, valDisplay } = createSliderRow('domain-slider', percent);
+
+    slider.addEventListener('input', (e) => {
+      valDisplay.textContent = `${e.target.value}%`;
+    });
+
+    slider.addEventListener('change', async (e) => {
+      const value = Number(e.target.value);
+      await saveVolume(origin, value);
+      syncTabsWithDomain(origin, value);
+    });
+
+    deleteBtn.addEventListener('click', async () => {
+      await chrome.storage.local.remove(`vol_${origin}`);
+      await syncTabsWithDomain(origin, DEFAULT_PERCENT);
+      renderDomainList();
+    });
+
+    return h('div', { class: 'domain-item scroll-anim-item' }, [
+      h('div', { class: 'domain-header' }, [
+        h('span', { class: 'domain-title', title: origin, text: new URL(origin).hostname }),
+        deleteBtn
+      ]),
+      row
+    ]);
+  }
+
+  async function renderDomainList() {
+    const seq = ++domainListRenderSeq;
+    const items = await chrome.storage.local.get(null);
+    if (seq !== domainListRenderSeq) return;
+
+    const origins = Object.keys(items)
+      .filter((key) => key.startsWith('vol_'))
+      .map((key) => key.slice('vol_'.length))
+      .filter(isOriginKey)
+      .sort();
+
+    if (origins.length === 0) {
+      showEmpty(els.domainListContainer, t('emptyDomains'));
+      return;
+    }
+
+    els.domainListContainer.replaceChildren(
+      ...origins.map((origin) => createDomainItem(origin, toPercent(extractVolume(items[`vol_${origin}`]))))
+    );
+    requestAnimationFrame(() => attachScrollObserver(els.domainListContainer));
+  }
+
+  els.addDomainBtn.addEventListener('click', async () => {
     const input = els.domainInput.value.trim();
     if (!input) return;
-    let urlStr = input;
-    if (!urlStr.startsWith('http')) urlStr = 'https://' + urlStr;
-    
-    try {
-      const u = new URL(urlStr);
-      const originKey = u.origin; 
-      saveVolumeWithLimit(originKey, 100);
-      els.domainInput.value = '';
-      setTimeout(renderDomainList, 100);
-    } catch(e) {
-      alert("Invalid domain or URL");
+    const keys = getUrlKeys(/^https?:\/\//i.test(input) ? input : `https://${input}`);
+    if (!keys) {
+      alert(t('invalidDomain'));
+      return;
     }
+    const key = `vol_${keys.origin}`;
+    // 既存の設定を 100% で上書きしない
+    if ((await chrome.storage.local.get(key))[key] === undefined) {
+      await saveVolume(keys.origin, DEFAULT_PERCENT);
+    }
+    els.domainInput.value = '';
+    renderDomainList();
   });
 
   updateLangUI();
+  init();
 });
