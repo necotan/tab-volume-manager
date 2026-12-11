@@ -1,0 +1,12 @@
+# OS
+.DS_Store
+Thumbs.db
+
+# 配布用に作った ZIP
+*.zip
+
+# Claude Code: 共有する設定とフックだけ追跡する
+/.claude/*
+!/.claude/settings.json
+!/.claude/hooks/
+/.claude/hooks/.verified
